@@ -1,6 +1,7 @@
 import {
   BlackoutRect,
   ConversionOptions,
+  DecodedFrame,
   DicomMetadata,
   Locale,
   ParsedDicomFile,
@@ -35,31 +36,37 @@ export function resolveFrameWindowParams(
 }
 
 /**
- * Pure pixel-to-RGBA windowing & contrast pipeline.
- * Supports 8/12/16-bit signed/unsigned grayscale, MONOCHROME1/2, RGB, RescaleSlope/Intercept,
- * Window Level/Width, local contrast boost (clipLimit), and gamma.
+ * Pure DecodedFrame-to-RGBA windowing & contrast pipeline.
+ * Supports 8/12/16-bit signed/unsigned grayscale, MONOCHROME1/2, RGB/YBR/JPEG RGBA,
+ * RescaleSlope/Intercept, Window Level/Width, local contrast boost (clipLimit), and gamma.
  */
-export function renderRawFrameToRgba(
-  dicom: ParsedDicomFile,
-  frameIndex: number,
+export function renderDecodedFrameToRgba(
+  frame: DecodedFrame,
+  metadata: DicomMetadata,
   params: FrameWindowParams
 ): Uint8ClampedArray {
-  const {rows, columns, samplesPerPixel, photometricInterpretation, rescaleSlope, rescaleIntercept} =
-    dicom.metadata;
-  const totalPixels = rows * columns;
-  const clampedIndex = Math.max(0, Math.min(frameIndex, Math.max(0, dicom.metadata.numberOfFrames - 1)));
+  const width = frame.width || metadata.columns;
+  const height = frame.height || metadata.rows;
+  const totalPixels = width * height;
+  const contrastFactor = 1 + (params.clipLimit - 1) * 0.45;
+  const invGamma = 1 / Math.max(0.2, params.gamma);
 
-  // Pre-decoded encapsulated JPEG/color frames
-  if (dicom.rgbaFrames && dicom.rgbaFrames[clampedIndex]) {
-    const src = dicom.rgbaFrames[clampedIndex];
+  // Pre-decoded color frames (JPEG Baseline/Lossless/J2K RGB/YBR, uncompressed RGB/YBR, RLE Color)
+  if (frame.rgba) {
+    const src = frame.rgba;
+    // Fast path when no color/contrast adjustments are needed
+    if (contrastFactor === 1 && params.gamma === 1 && !params.invert) {
+      return src;
+    }
     const out = new Uint8ClampedArray(src.length);
-    const contrast = 1 + (params.clipLimit - 1) * 0.45;
-    const invGamma = 1 / Math.max(0.2, params.gamma);
     for (let i = 0; i < src.length; i += 4) {
       for (let c = 0; c < 3; c++) {
         let norm = src[i + c] / 255;
-        norm = (norm - 0.5) * contrast + 0.5;
-        norm = Math.max(0, Math.min(1, norm));
+        if (contrastFactor !== 1) {
+          norm = (norm - 0.5) * contrastFactor + 0.5;
+          if (norm < 0) norm = 0;
+          else if (norm > 1) norm = 1;
+        }
         if (params.gamma !== 1) norm = Math.pow(norm, invGamma);
         if (params.invert) norm = 1 - norm;
         out[i + c] = Math.round(norm * 255);
@@ -69,43 +76,25 @@ export function renderRawFrameToRgba(
     return out;
   }
 
-  const raw = dicom.frames[clampedIndex];
+  const raw = frame.samples;
   const rgba = new Uint8ClampedArray(totalPixels * 4);
   if (!raw) return rgba;
 
-  const isMonochrome1 = photometricInterpretation.toUpperCase() === 'MONOCHROME1';
+  const isMonochrome1 = metadata.photometricInterpretation.toUpperCase() === 'MONOCHROME1';
   const effectiveInvert = isMonochrome1 ? !params.invert : params.invert;
-  const contrastFactor = 1 + (params.clipLimit - 1) * 0.45;
-  const invGamma = 1 / Math.max(0.2, params.gamma);
-
-  if (samplesPerPixel >= 3) {
-    for (let i = 0; i < totalPixels; i++) {
-      const srcIdx = i * samplesPerPixel;
-      const dstIdx = i * 4;
-      for (let c = 0; c < 3; c++) {
-        let norm = (raw[srcIdx + c] ?? 0) / 255;
-        norm = (norm - 0.5) * contrastFactor + 0.5;
-        norm = Math.max(0, Math.min(1, norm));
-        if (params.gamma !== 1) norm = Math.pow(norm, invGamma);
-        if (params.invert) norm = 1 - norm;
-        rgba[dstIdx + c] = Math.round(norm * 255);
-      }
-      rgba[dstIdx + 3] = 255;
-    }
-    return rgba;
-  }
+  const {rescaleSlope, rescaleIntercept} = metadata;
 
   const low = params.center - params.width / 2;
   const invWidth = 1 / Math.max(1, params.width);
+  const pixelCount = Math.min(totalPixels, raw.length);
 
-  for (let i = 0; i < totalPixels; i++) {
+  for (let i = 0; i < pixelCount; i++) {
     const hu = raw[i] * rescaleSlope + rescaleIntercept;
     let norm = (hu - low) * invWidth;
     if (norm < 0) norm = 0;
     else if (norm > 1) norm = 1;
 
     if (contrastFactor !== 1) {
-      // Smooth S-curve local contrast enhancement approximating CLAHE punch
       norm = (norm - 0.5) * contrastFactor + 0.5;
       if (norm < 0) norm = 0;
       else if (norm > 1) norm = 1;
@@ -142,44 +131,59 @@ export function getOutputDimensions(
 }
 
 /**
- * Renders a complete DICOM frame onto a 2D canvas with:
+ * Synchronously renders a pre-decoded DICOM frame onto a 2D canvas with:
  * - Windowing + contrast + gamma + invert
  * - Rotation & horizontal flip
  * - Burned-in PHI blackout rectangles (drawn in image coordinate space)
  * - Configurable DICOM metadata overlay with high-contrast scrim
+ * Set preserveCanvasDimensions=true when encoding H.264 MP4 with padded even dimensions.
  */
-export function drawDicomFrameToCanvas(
+export function drawDecodedFrameToCanvas(
   canvas: HTMLCanvasElement,
   dicom: ParsedDicomFile,
-  frameIndex: number,
+  frame: DecodedFrame,
   options: ConversionOptions,
   blackoutRects: BlackoutRect[],
   locale: Locale = 'de',
-  scratchCanvas?: HTMLCanvasElement
+  scratchCanvas?: HTMLCanvasElement,
+  preserveCanvasDimensions = false
 ): void {
-  const {rows, columns} = dicom.metadata;
-  const {width: outW, height: outH} = getOutputDimensions(rows, columns, options.rotation);
+  const srcW = frame.width || dicom.metadata.columns;
+  const srcH = frame.height || dicom.metadata.rows;
+  const {width: naturalW, height: naturalH} = getOutputDimensions(srcH, srcW, options.rotation);
 
-  if (canvas.width !== outW || canvas.height !== outH) {
-    canvas.width = outW;
-    canvas.height = outH;
+  if (!preserveCanvasDimensions && (canvas.width !== naturalW || canvas.height !== naturalH)) {
+    canvas.width = naturalW;
+    canvas.height = naturalH;
   }
+
+  const outW = canvas.width || naturalW;
+  const outH = canvas.height || naturalH;
 
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
   const params = resolveFrameWindowParams(dicom, options);
-  const rgba = renderRawFrameToRgba(dicom, frameIndex, params);
+  const rgba = renderDecodedFrameToRgba(frame, dicom.metadata, params);
 
   const srcCanvas = scratchCanvas ?? document.createElement('canvas');
-  if (srcCanvas.width !== columns || srcCanvas.height !== rows) {
-    srcCanvas.width = columns;
-    srcCanvas.height = rows;
+  if (srcCanvas.width !== srcW || srcCanvas.height !== srcH) {
+    srcCanvas.width = srcW;
+    srcCanvas.height = srcH;
   }
   const srcCtx = srcCanvas.getContext('2d');
   if (!srcCtx) return;
 
-  const imgData = new ImageData(new Uint8ClampedArray(rgba), columns, rows);
+  const expectedLen = srcW * srcH * 4;
+  const pixelBuf =
+    rgba.length === expectedLen
+      ? new Uint8ClampedArray(rgba)
+      : new Uint8ClampedArray(expectedLen);
+  if (rgba.length !== expectedLen) {
+    pixelBuf.set(rgba.subarray(0, Math.min(rgba.length, expectedLen)));
+  }
+
+  const imgData = new ImageData(pixelBuf, srcW, srcH);
   srcCtx.putImageData(imgData, 0, 0);
 
   // Draw base image with rotation & flip
@@ -191,7 +195,7 @@ export function drawDicomFrameToCanvas(
   if (options.flipHorizontal) {
     ctx.scale(-1, 1);
   }
-  ctx.drawImage(srcCanvas, -columns / 2, -rows / 2);
+  ctx.drawImage(srcCanvas, -srcW / 2, -srcH / 2);
   ctx.restore();
 
   // Apply PHI Blackout / Pixel-Schwärzung regions in output viewport coordinates
@@ -253,6 +257,33 @@ export function drawDicomFrameToCanvas(
     });
     ctx.restore();
   }
+}
+
+/**
+ * Async helper: decodes a DICOM frame on-demand (uncompressed, JPEG, Lossless, J2K, RLE)
+ * and renders it onto the target 2D canvas.
+ */
+export async function drawDicomFrameToCanvas(
+  canvas: HTMLCanvasElement,
+  dicom: ParsedDicomFile,
+  frameIndex: number,
+  options: ConversionOptions,
+  blackoutRects: BlackoutRect[],
+  locale: Locale = 'de',
+  scratchCanvas?: HTMLCanvasElement,
+  preserveCanvasDimensions = false
+): Promise<void> {
+  const frame = await dicom.decodeFrame(frameIndex);
+  drawDecodedFrameToCanvas(
+    canvas,
+    dicom,
+    frame,
+    options,
+    blackoutRects,
+    locale,
+    scratchCanvas,
+    preserveCanvasDimensions
+  );
 }
 
 export function getDisplayMetadataSummary(metadata: DicomMetadata, locale: Locale): string {

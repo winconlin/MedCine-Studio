@@ -53,7 +53,7 @@ async function encodeGifFromDicom(
   const total = dicom.metadata.numberOfFrames;
 
   for (let i = 0; i < total; i++) {
-    drawDicomFrameToCanvas(canvas, dicom, i, options, blackoutRects, locale, scratch);
+    await drawDicomFrameToCanvas(canvas, dicom, i, options, blackoutRects, locale, scratch);
     const {data} = ctx.getImageData(0, 0, width, height);
     const palette = quantize(data, 128);
     const indexed = applyPalette(data, palette);
@@ -85,7 +85,14 @@ async function encodeMp4WithWebCodecs(
   const width = makeEvenDimension(rawDims.width);
   const height = makeEvenDimension(rawDims.height);
 
-  const codecCandidates = ['avc1.42001f', 'avc1.42E01E', 'avc1.4d002a'];
+  const codecCandidates = [
+    'avc1.42001f',
+    'avc1.420028',
+    'avc1.4d002a',
+    'avc1.64002a',
+    'avc1.640032',
+    'avc1.42E01E',
+  ];
   let selectedCodec: string | null = null;
   for (const codec of codecCandidates) {
     try {
@@ -146,7 +153,10 @@ async function encodeMp4WithWebCodecs(
   try {
     for (let i = 0; i < total; i++) {
       if (encodeError) throw encodeError;
-      drawDicomFrameToCanvas(canvas, dicom, i, options, blackoutRects, locale, scratch);
+      while (encoder.encodeQueueSize > 8 && !encodeError) {
+        await new Promise((r) => setTimeout(r, 8));
+      }
+      await drawDicomFrameToCanvas(canvas, dicom, i, options, blackoutRects, locale, scratch, true);
       const frame = new VideoFrame(canvas, {
         timestamp: i * frameDurationUs,
         duration: frameDurationUs,
@@ -217,7 +227,7 @@ async function encodeWithMediaRecorder(
   const frameIntervalMs = Math.max(16, Math.round(1000 / Math.max(1, fps)));
 
   for (let i = 0; i < total; i++) {
-    drawDicomFrameToCanvas(canvas, dicom, i, options, blackoutRects, locale, scratch);
+    await drawDicomFrameToCanvas(canvas, dicom, i, options, blackoutRects, locale, scratch);
     onFrameProgress?.((i + 1) / total);
     await new Promise((r) => setTimeout(r, Math.min(frameIntervalMs, 45)));
   }
@@ -250,7 +260,7 @@ async function encodePngSequenceZip(
   const padWidth = Math.max(3, String(total).length);
 
   for (let i = 0; i < total; i++) {
-    drawDicomFrameToCanvas(canvas, dicom, i, options, blackoutRects, locale, scratch);
+    await drawDicomFrameToCanvas(canvas, dicom, i, options, blackoutRects, locale, scratch);
     const pngBlob = await canvasToBlob(canvas, 'image/png');
     zip.file(`${baseName}_frame_${String(i + 1).padStart(padWidth, '0')}.png`, pngBlob);
     onFrameProgress?.((i + 1) / total);
@@ -293,7 +303,7 @@ export async function exportSingleDicom(
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
-    drawDicomFrameToCanvas(canvas, dicom, 0, options, mergedMasks, locale);
+    await drawDicomFrameToCanvas(canvas, dicom, 0, options, mergedMasks, locale);
 
     const formats = options.imageFormats.length > 0 ? options.imageFormats : ['png'];
     for (let idx = 0; idx < formats.length; idx++) {

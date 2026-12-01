@@ -82,12 +82,24 @@ export interface DicomMetadata {
   bitsStored: number;
   pixelRepresentation: number;
   samplesPerPixel: number;
+  planarConfiguration: number;
   photometricInterpretation: string;
   rescaleSlope: number;
   rescaleIntercept: number;
   windowCenter: number | null;
   windowWidth: number | null;
   transferSyntaxUid: string;
+  transferSyntaxName: string;
+}
+
+export interface DecodedFrame {
+  /** Grayscale or interleaved RGB samples when raw numeric */
+  samples?: Uint8Array | Uint16Array | Int16Array;
+  /** Pre-converted RGBA pixels (e.g. from JPEG Baseline or YBR conversion) */
+  rgba?: Uint8ClampedArray;
+  width: number;
+  height: number;
+  samplesPerPixel: number;
 }
 
 export interface ParsedDicomFile {
@@ -97,13 +109,13 @@ export interface ParsedDicomFile {
   contentType: DicomContentType;
   metadata: DicomMetadata;
   tags: DicomTagEntry[];
-  /** Raw numeric frames (either Int16Array/Uint16Array/Uint8Array per frame) */
-  frames: Array<Uint8Array | Uint16Array | Int16Array>;
-  /** Optional pre-decoded RGBA frames for encapsulated JPEG/compressed DICOMs */
-  rgbaFrames?: Uint8ClampedArray[];
+  /** Lazy on-demand frame decoder with bounded caching for large multi-frame cine files */
+  decodeFrame: (frameIndex: number) => Promise<DecodedFrame>;
+  /** Synchronously cached first frame for instant render & unit tests */
+  firstFrame: DecodedFrame;
   pixelMin: number;
   pixelMax: number;
-  /** Original binary for re-download of demo DICOMs */
+  /** Optional raw binary for re-download of demo DICOMs */
   rawBytes?: Uint8Array;
 }
 
@@ -159,6 +171,7 @@ export interface QueueItem {
   progress: number;
   errorMessage?: string;
   parsed?: ParsedDicomFile;
+  sourceFile?: File;
   artifacts: ConversionArtifact[];
   /** Optional per-file blackout masks merged with global masks */
   blackoutRects: BlackoutRect[];

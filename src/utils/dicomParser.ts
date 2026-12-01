@@ -1,5 +1,6 @@
 import dicomParser from 'dicom-parser';
 import {
+  DecodedFrame,
   DicomContentType,
   DicomDirSeries,
   DicomMetadata,
@@ -7,6 +8,12 @@ import {
   OverlayField,
   ParsedDicomFile,
 } from '../types/dicom';
+import {
+  buildEncapsulatedFrameIndex,
+  decodeEncapsulatedFrame,
+  decodeUncompressedColorToRgba,
+  getTransferSyntaxName,
+} from './dicomCodecs';
 
 interface KnownTagInfo {
   name: string;
@@ -48,6 +55,7 @@ const KNOWN_DICOM_TAGS: Record<string, KnownTagInfo> = {
   x00200013: {name: 'Instance Number'},
   x00280002: {name: 'Samples per Pixel'},
   x00280004: {name: 'Photometric Interpretation'},
+  x00280006: {name: 'Planar Configuration'},
   x00280008: {name: 'Number of Frames', overlayField: OverlayField.NUMBER_OF_FRAMES},
   x00280010: {name: 'Rows'},
   x00280011: {name: 'Columns'},
@@ -106,7 +114,7 @@ function safeFirstNumber(dataSet: dicomParser.DataSet, tag: string): number | nu
 function safeInt(dataSet: dicomParser.DataSet, tag: string, fallback: number): number {
   const element = dataSet.elements[tag];
   if (!element) return fallback;
-  if (element.length === 2) {
+  if (element.length === 2 && element.vr !== 'IS' && element.vr !== 'DS') {
     try {
       const val = dataSet.uint16(tag);
       if (val !== undefined) return val;
@@ -114,7 +122,7 @@ function safeInt(dataSet: dicomParser.DataSet, tag: string, fallback: number): n
       // fall through
     }
   }
-  if (element.length === 4) {
+  if (element.length === 4 && element.vr !== 'IS' && element.vr !== 'DS') {
     try {
       const val = dataSet.uint32(tag);
       if (val !== undefined) return val;
@@ -131,7 +139,11 @@ export function formatTagHex(tag: string): string {
   return `(${clean.slice(0, 4)},${clean.slice(4, 8)})`;
 }
 
-export function inferFrameRate(dataSet: dicomParser.DataSet, numberOfFrames: number, defaultFps = 15): number {
+export function inferFrameRate(
+  dataSet: dicomParser.DataSet,
+  numberOfFrames: number,
+  defaultFps = 15
+): number {
   const cineRate = safeFirstNumber(dataSet, 'x00180040');
   if (cineRate && cineRate > 0) return cineRate;
 
@@ -166,7 +178,7 @@ export function extractDicomTags(dataSet: dicomParser.DataSet): DicomTagEntry[] 
   const sortedKeys = Object.keys(dataSet.elements).sort();
 
   for (const tag of sortedKeys) {
-    if (tag === 'x7fe00010') continue; // Skip binary pixel payload
+    if (tag === 'x7fe00010') continue;
     const el = dataSet.elements[tag];
     if (!el || el.items) continue;
 
@@ -174,7 +186,7 @@ export function extractDicomTags(dataSet: dicomParser.DataSet): DicomTagEntry[] 
     const known = KNOWN_DICOM_TAGS[tag.toLowerCase()];
     let value = '';
 
-    if (vr === 'US' || (el.length === 2 && !vr)) {
+    if (vr === 'US' || (el.length === 2 && !vr && known?.name !== 'Number of Frames')) {
       const v = dataSet.uint16(tag);
       value = v !== undefined ? String(v) : '';
     } else if (vr === 'SS') {
@@ -213,66 +225,75 @@ export function extractDicomTags(dataSet: dicomParser.DataSet): DicomTagEntry[] 
   return entries;
 }
 
-async function decodeEncapsulatedFrames(
-  byteArray: Uint8Array,
-  dataSet: dicomParser.DataSet,
-  pixelDataElement: dicomParser.Element,
-  numberOfFrames: number,
-  rows: number,
-  columns: number
-): Promise<Uint8ClampedArray[] | null> {
-  if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') {
-    return null;
+function formatDicomParserError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object' && 'exception' in err) {
+    const inner = (err as {exception: unknown}).exception;
+    return inner instanceof Error ? inner.message : String(inner);
   }
+  return String(err);
+}
 
-  const fragments = pixelDataElement.fragments;
-  if (!fragments || fragments.length === 0) return null;
-
-  const decodedFrames: Uint8ClampedArray[] = [];
-  const scratch = document.createElement('canvas');
-  scratch.width = columns;
-  scratch.height = rows;
-  const ctx = scratch.getContext('2d');
-  if (!ctx) return null;
-
-  const frameCount = Math.max(1, numberOfFrames);
-  for (let frameIdx = 0; frameIdx < frameCount; frameIdx++) {
-    try {
-      const frameBytes = dicomParser.readEncapsulatedPixelDataFromFragments(
-        dataSet,
-        pixelDataElement,
-        frameIdx
-      );
-      const blob = new Blob([new Uint8Array(frameBytes)], {type: 'image/jpeg'});
-      const bitmap = await createImageBitmap(blob);
-      ctx.clearRect(0, 0, columns, rows);
-      ctx.drawImage(bitmap, 0, 0, columns, rows);
-      bitmap.close();
-      decodedFrames.push(new Uint8ClampedArray(ctx.getImageData(0, 0, columns, rows).data));
-    } catch {
-      // Fallback: try raw fragment directly
-      const frag = fragments[frameIdx];
-      if (!frag) break;
-      try {
-        const slice = byteArray.slice(frag.position, frag.position + frag.length);
-        const blob = new Blob([slice], {type: 'image/jpeg'});
-        const bitmap = await createImageBitmap(blob);
-        ctx.clearRect(0, 0, columns, rows);
-        ctx.drawImage(bitmap, 0, 0, columns, rows);
-        bitmap.close();
-        decodedFrames.push(new Uint8ClampedArray(ctx.getImageData(0, 0, columns, rows).data));
-      } catch {
-        return null;
+function extractTransferSyntaxFromMetaHeader(bytes: Uint8Array): string | null {
+  try {
+    const metaDs = dicomParser.parseDicom(bytes, {untilTag: 'x0002ffff'});
+    const ts = safeString(metaDs, 'x00020010');
+    return ts || null;
+  } catch (err) {
+    if (err && typeof err === 'object' && 'dataSet' in err) {
+      const ds = (err as {dataSet?: dicomParser.DataSet}).dataSet;
+      if (ds) {
+        const ts = safeString(ds, 'x00020010');
+        if (ts) return ts;
       }
     }
+    return null;
   }
+}
 
-  return decodedFrames.length > 0 ? decodedFrames : null;
+function parseDicomFlexible(bytes: Uint8Array): {dataSet: dicomParser.DataSet; inferredTransferSyntax: string} {
+  // 1. Standard Part-10 with 128-byte preamble + "DICM"
+  try {
+    const ds = dicomParser.parseDicom(bytes);
+    const ts = safeString(ds, 'x00020010') || '1.2.840.10008.1.2.1';
+    return {dataSet: ds, inferredTransferSyntax: ts};
+  } catch (part10Err) {
+    // 1b. Recover partial dataset if parsing succeeded past PixelData (common on vendor trailing padding!)
+    if (part10Err && typeof part10Err === 'object' && 'dataSet' in part10Err) {
+      const partial = (part10Err as {dataSet?: dicomParser.DataSet}).dataSet;
+      if (partial && (partial.elements.x7fe00010 || partial.elements.x00041220)) {
+        const ts =
+          safeString(partial, 'x00020010') ||
+          extractTransferSyntaxFromMetaHeader(bytes) ||
+          '1.2.840.10008.1.2.1';
+        return {dataSet: partial, inferredTransferSyntax: ts};
+      }
+    }
+
+    // 2. Headerless DICOM without DICM preamble (equivalent to pydicom force=True)
+    for (const ts of ['1.2.840.10008.1.2', '1.2.840.10008.1.2.1']) {
+      try {
+        const ds = dicomParser.parseDicom(bytes, {TransferSyntaxUID: ts});
+        if (ds.elements.x7fe00010 || ds.elements.x00280010 || ds.elements.x00041220) {
+          return {dataSet: ds, inferredTransferSyntax: ts};
+        }
+      } catch (headerlessErr) {
+        if (headerlessErr && typeof headerlessErr === 'object' && 'dataSet' in headerlessErr) {
+          const partial = (headerlessErr as {dataSet?: dicomParser.DataSet}).dataSet;
+          if (partial && partial.elements.x7fe00010 && partial.elements.x00280010) {
+            return {dataSet: partial, inferredTransferSyntax: ts};
+          }
+        }
+      }
+    }
+    throw new Error(formatDicomParserError(part10Err));
+  }
 }
 
 export function isDicomDirBuffer(bytes: Uint8Array): boolean {
   try {
-    const dataSet = dicomParser.parseDicom(bytes);
+    const {dataSet} = parseDicomFlexible(bytes);
     return Boolean(dataSet.elements.x00041220);
   } catch {
     return false;
@@ -280,7 +301,7 @@ export function isDicomDirBuffer(bytes: Uint8Array): boolean {
 }
 
 export function parseDicomDirBuffer(bytes: Uint8Array): DicomDirSeries[] {
-  const dataSet = dicomParser.parseDicom(bytes);
+  const {dataSet} = parseDicomFlexible(bytes);
   const seq = dataSet.elements.x00041220;
   if (!seq || !seq.items || seq.items.length === 0) {
     throw new Error('DICOMDIR enthält keine DirectoryRecordSequence (0004,1220).');
@@ -349,19 +370,47 @@ export function parseDicomDirBuffer(bytes: Uint8Array): DicomDirSeries[] {
   );
 }
 
+function computePixelMinMax(frame: DecodedFrame, rescaleSlope: number, rescaleIntercept: number): {
+  min: number;
+  max: number;
+} {
+  if (frame.rgba || !frame.samples) {
+    return {min: 0, max: 255};
+  }
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  const arr = frame.samples;
+  // Subsample large frames lightly for instant min/max scan
+  const step = arr.length > 300_000 ? 4 : 1;
+  for (let i = 0; i < arr.length; i += step) {
+    const v = arr[i] * rescaleSlope + rescaleIntercept;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) {
+    return {min: 0, max: 255};
+  }
+  return {min, max};
+}
+
 /**
- * Parses any uncompressed or browser-decodable JPEG-encapsulated DICOM buffer
- * (supports .dcm and extensionless DICOM files).
+ * Parses uncompressed, RLE Lossless, JPEG Baseline/Extended, JPEG Lossless, and JPEG 2000
+ * DICOM files (including extensionless files and headerless DICOMs) with lazy on-demand frame decoding.
  */
 export async function parseDicomBuffer(
   bytes: Uint8Array,
   fileName: string,
   relativePath = fileName,
-  id = `dcm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  id = `dcm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  keepRawBytes = false
 ): Promise<ParsedDicomFile> {
   let dataSet: dicomParser.DataSet;
+  let transferSyntaxUid: string;
+
   try {
-    dataSet = dicomParser.parseDicom(bytes);
+    const res = parseDicomFlexible(bytes);
+    dataSet = res.dataSet;
+    transferSyntaxUid = res.inferredTransferSyntax;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`Ungültige DICOM-Struktur in ${fileName}: ${msg}`);
@@ -382,101 +431,16 @@ export async function parseDicomBuffer(
   const bitsStored = safeInt(dataSet, 'x00280101', bitsAllocated);
   const pixelRepresentation = safeInt(dataSet, 'x00280103', 0);
   const samplesPerPixel = safeInt(dataSet, 'x00280002', 1);
+  const planarConfiguration = safeInt(dataSet, 'x00280006', 0);
   const photometricInterpretation = safeString(dataSet, 'x00280004') || 'MONOCHROME2';
   const rescaleSlope = safeFirstNumber(dataSet, 'x00281053') ?? 1;
   const rescaleIntercept = safeFirstNumber(dataSet, 'x00281052') ?? 0;
   const windowCenter = safeFirstNumber(dataSet, 'x00281050');
   const windowWidth = safeFirstNumber(dataSet, 'x00281051');
   const declaredFrames = Math.max(1, safeInt(dataSet, 'x00280008', 1));
-  const transferSyntaxUid = safeString(dataSet, 'x00020010') || '1.2.840.10008.1.2.1';
+  const transferSyntaxName = getTransferSyntaxName(transferSyntaxUid);
 
-  const bytesPerSample = bitsAllocated > 8 ? 2 : 1;
-  const valuesPerFrame = rows * columns * samplesPerPixel;
-  const bytesPerFrame = valuesPerFrame * bytesPerSample;
-
-  let frames: Array<Uint8Array | Uint16Array | Int16Array> = [];
-  let rgbaFrames: Uint8ClampedArray[] | undefined;
-  let pixelMin = Number.POSITIVE_INFINITY;
-  let pixelMax = Number.NEGATIVE_INFINITY;
-
-  if (pixelDataElement.encapsulatedPixelData) {
-    const decoded = await decodeEncapsulatedFrames(
-      bytes,
-      dataSet,
-      pixelDataElement,
-      declaredFrames,
-      rows,
-      columns
-    );
-    if (!decoded) {
-      throw new Error(
-        `${fileName} verwendet eine komprimierte Transfer-Syntax (${transferSyntaxUid}), die vom Browser-Decoder nicht direkt unterstützt wird.`
-      );
-    }
-    rgbaFrames = decoded;
-    pixelMin = 0;
-    pixelMax = 255;
-  } else {
-    const availableBytes = pixelDataElement.length;
-    const inferredFrames = Math.max(1, Math.floor(availableBytes / Math.max(1, bytesPerFrame)));
-    const frameCount = Math.min(declaredFrames, inferredFrames);
-    const startOffset = pixelDataElement.dataOffset;
-
-    for (let f = 0; f < frameCount; f++) {
-      const frameByteStart = startOffset + f * bytesPerFrame;
-      if (bytesPerSample === 1) {
-        const arr = new Uint8Array(valuesPerFrame);
-        arr.set(bytes.subarray(frameByteStart, frameByteStart + bytesPerFrame));
-        if (f === 0) {
-          for (let i = 0; i < arr.length; i++) {
-            const v = arr[i] * rescaleSlope + rescaleIntercept;
-            if (v < pixelMin) pixelMin = v;
-            if (v > pixelMax) pixelMax = v;
-          }
-        }
-        frames.push(arr);
-      } else {
-        const view = new DataView(bytes.buffer, bytes.byteOffset + frameByteStart, bytesPerFrame);
-        if (pixelRepresentation === 1) {
-          const arr = new Int16Array(valuesPerFrame);
-          for (let i = 0; i < valuesPerFrame; i++) {
-            const rawVal = view.getInt16(i * 2, true);
-            arr[i] = rawVal;
-            if (f === 0) {
-              const v = rawVal * rescaleSlope + rescaleIntercept;
-              if (v < pixelMin) pixelMin = v;
-              if (v > pixelMax) pixelMax = v;
-            }
-          }
-          frames.push(arr);
-        } else {
-          const arr = new Uint16Array(valuesPerFrame);
-          for (let i = 0; i < valuesPerFrame; i++) {
-            const rawVal = view.getUint16(i * 2, true);
-            arr[i] = rawVal;
-            if (f === 0) {
-              const v = rawVal * rescaleSlope + rescaleIntercept;
-              if (v < pixelMin) pixelMin = v;
-              if (v > pixelMax) pixelMax = v;
-            }
-          }
-          frames.push(arr);
-        }
-      }
-    }
-  }
-
-  if (!Number.isFinite(pixelMin) || !Number.isFinite(pixelMax)) {
-    pixelMin = 0;
-    pixelMax = 255;
-  }
-
-  const actualFrames = rgbaFrames ? rgbaFrames.length : frames.length;
-  const cineRate = inferFrameRate(dataSet, actualFrames, 15);
-  const contentType =
-    actualFrames > 1 ? DicomContentType.MOVING_IMAGE : DicomContentType.SINGLE_IMAGE;
-
-  const metadata: DicomMetadata = {
+  const baseMetadata: DicomMetadata = {
     fileName,
     relativePath,
     modality: safeString(dataSet, 'x00080060') || 'OT',
@@ -491,33 +455,163 @@ export async function parseDicomBuffer(
     studyTime: safeString(dataSet, 'x00080030'),
     institutionName: safeString(dataSet, 'x00080080'),
     manufacturer: safeString(dataSet, 'x00080070'),
-    numberOfFrames: actualFrames,
-    cineRate,
+    numberOfFrames: declaredFrames,
+    cineRate: inferFrameRate(dataSet, declaredFrames, 15),
     rows,
     columns,
     bitsAllocated,
     bitsStored,
     pixelRepresentation,
     samplesPerPixel,
+    planarConfiguration,
     photometricInterpretation,
     rescaleSlope,
     rescaleIntercept,
     windowCenter,
     windowWidth,
     transferSyntaxUid,
+    transferSyntaxName,
   };
+
+  let actualFrames = declaredFrames;
+  let decodeRawFrame: (frameIndex: number) => Promise<DecodedFrame>;
+
+  if (pixelDataElement.encapsulatedPixelData) {
+    const frameIndexTable = buildEncapsulatedFrameIndex(
+      dataSet,
+      pixelDataElement,
+      declaredFrames,
+      transferSyntaxUid
+    );
+    actualFrames = frameIndexTable.frameCount;
+    baseMetadata.numberOfFrames = actualFrames;
+    baseMetadata.cineRate = inferFrameRate(dataSet, actualFrames, 15);
+
+    decodeRawFrame = async (frameIndex: number) => {
+      const clamped = Math.max(0, Math.min(frameIndex, actualFrames - 1));
+      const frameBytes = frameIndexTable.getFrameBytes(clamped);
+      return decodeEncapsulatedFrame(frameBytes, baseMetadata);
+    };
+  } else {
+    // Uncompressed pixel data (Implicit/Explicit VR Little or Big Endian)
+    const littleEndian = transferSyntaxUid !== '1.2.840.10008.1.2.2';
+    const bytesPerSample = bitsAllocated > 8 ? 2 : 1;
+    const isYbr422 = photometricInterpretation.toUpperCase() === 'YBR_FULL_422';
+    const bytesPerFrame = isYbr422
+      ? rows * columns * 2
+      : rows * columns * samplesPerPixel * bytesPerSample;
+
+    const availableBytes = Math.min(
+      pixelDataElement.length,
+      Math.max(0, bytes.byteLength - pixelDataElement.dataOffset)
+    );
+    const inferredFrames = Math.max(1, Math.floor(availableBytes / Math.max(1, bytesPerFrame)));
+    actualFrames = Math.min(declaredFrames, inferredFrames);
+    baseMetadata.numberOfFrames = actualFrames;
+    baseMetadata.cineRate = inferFrameRate(dataSet, actualFrames, 15);
+
+    const startOffset = pixelDataElement.dataOffset;
+
+    decodeRawFrame = async (frameIndex: number) => {
+      const clamped = Math.max(0, Math.min(frameIndex, actualFrames - 1));
+      const frameByteStart = startOffset + clamped * bytesPerFrame;
+
+      if (samplesPerPixel >= 3 || isYbr422) {
+        const slice = bytes.subarray(frameByteStart, frameByteStart + bytesPerFrame);
+        return {
+          rgba: decodeUncompressedColorToRgba(
+            slice,
+            rows,
+            columns,
+            photometricInterpretation,
+            planarConfiguration
+          ),
+          width: columns,
+          height: rows,
+          samplesPerPixel: 3,
+        };
+      }
+
+      const totalPixels = rows * columns;
+      if (bytesPerSample === 1) {
+        const arr = bytes.subarray(frameByteStart, frameByteStart + totalPixels);
+        return {samples: arr, width: columns, height: rows, samplesPerPixel: 1};
+      }
+
+      const view = new DataView(bytes.buffer, bytes.byteOffset + frameByteStart, bytesPerFrame);
+      if (pixelRepresentation === 1) {
+        const arr = new Int16Array(totalPixels);
+        for (let i = 0; i < totalPixels; i++) {
+          arr[i] = view.getInt16(i * 2, littleEndian);
+        }
+        return {samples: arr, width: columns, height: rows, samplesPerPixel: 1};
+      }
+
+      const arr = new Uint16Array(totalPixels);
+      for (let i = 0; i < totalPixels; i++) {
+        arr[i] = view.getUint16(i * 2, littleEndian);
+      }
+      return {samples: arr, width: columns, height: rows, samplesPerPixel: 1};
+    };
+  }
+
+  // Verify frame 0 decodes cleanly right away and compute pixel range
+  let firstFrame: DecodedFrame;
+  try {
+    firstFrame = await decodeRawFrame(0);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `${fileName} (${transferSyntaxName}, ${actualFrames}F): ${detail}`
+    );
+  }
+
+  // Bounded LRU cache (max 24 frames per file) for smooth cine playback without OOM on 40+ files
+  const cache = new Map<number, DecodedFrame>();
+  cache.set(0, firstFrame);
+  const MAX_CACHE_FRAMES = 24;
+
+  const decodeFrame = async (frameIndex: number): Promise<DecodedFrame> => {
+    const clamped = Math.max(0, Math.min(frameIndex, actualFrames - 1));
+    const hit = cache.get(clamped);
+    if (hit) {
+      // Refresh LRU position
+      cache.delete(clamped);
+      cache.set(clamped, hit);
+      return hit;
+    }
+
+    const decoded = await decodeRawFrame(clamped);
+    cache.set(clamped, decoded);
+    if (cache.size > MAX_CACHE_FRAMES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined && oldestKey !== 0) {
+        cache.delete(oldestKey);
+      }
+    }
+    return decoded;
+  };
+
+  const {min: pixelMin, max: pixelMax} = computePixelMinMax(
+    firstFrame,
+    rescaleSlope,
+    rescaleIntercept
+  );
+
+  const contentType =
+    actualFrames > 1 ? DicomContentType.MOVING_IMAGE : DicomContentType.SINGLE_IMAGE;
 
   return {
     id,
     fileName,
     fileSize: bytes.byteLength,
     contentType,
-    metadata,
+    metadata: baseMetadata,
     tags: extractDicomTags(dataSet),
-    frames,
-    rgbaFrames,
+    decodeFrame,
+    firstFrame,
     pixelMin,
     pixelMax,
-    rawBytes: bytes,
+    rawBytes: keepRawBytes ? bytes : undefined,
   };
 }

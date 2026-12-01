@@ -83,7 +83,7 @@ export default function App() {
     for (const demo of demos) {
       const id = `demo-${demo.fileName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       try {
-        const parsed = await parseDicomBuffer(demo.bytes, demo.fileName, demo.fileName, id);
+        const parsed = await parseDicomBuffer(demo.bytes, demo.fileName, demo.fileName, id, true);
         parsedItems.push({
           id,
           fileName: demo.fileName,
@@ -151,6 +151,7 @@ export default function App() {
       const newItems: QueueItem[] = [];
       let loadedCount = 0;
 
+      let processedIdx = 0;
       for (const file of files) {
         if (file.name.startsWith('.') || file.name.toUpperCase() === 'DICOMDIR') continue;
         const id = `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -181,6 +182,10 @@ export default function App() {
             artifacts: [],
             blackoutRects: [],
           });
+        }
+        processedIdx++;
+        if (processedIdx % 4 === 0) {
+          await new Promise((r) => setTimeout(r, 0));
         }
       }
 

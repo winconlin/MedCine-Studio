@@ -23,7 +23,7 @@ import {
 } from '../types/dicom';
 import {triggerBlobDownload} from '../utils/exporter';
 import {
-  drawDicomFrameToCanvas,
+  drawDecodedFrameToCanvas,
   getDisplayMetadataSummary,
   resolveFrameWindowParams,
 } from '../utils/imageProcessing';
@@ -112,21 +112,51 @@ export const DicomViewport: React.FC<DicomViewportProps> = ({
     return () => window.clearInterval(timer);
   }, [dicom, isMoving, isPlaying, effectiveFps, totalFrames, loopEnabled]);
 
-  // Draw active DICOM frame onto canvas
+  // Draw active DICOM frame onto canvas (frame 0 renders synchronously via firstFrame, others lazy-decode)
   useEffect(() => {
     if (!dicom || !canvasRef.current) return;
     if (!scratchCanvasRef.current) {
       scratchCanvasRef.current = document.createElement('canvas');
     }
-    drawDicomFrameToCanvas(
-      canvasRef.current,
-      dicom,
-      frameIndex,
-      options,
-      mergedBlackoutRects,
-      locale,
-      scratchCanvasRef.current
-    );
+
+    if (frameIndex === 0) {
+      drawDecodedFrameToCanvas(
+        canvasRef.current,
+        dicom,
+        dicom.firstFrame,
+        options,
+        mergedBlackoutRects,
+        locale,
+        scratchCanvasRef.current
+      );
+      return;
+    }
+
+    let cancelled = false;
+    void dicom
+      .decodeFrame(frameIndex)
+      .then((decoded) => {
+        if (cancelled || !canvasRef.current) return;
+        if (!scratchCanvasRef.current) {
+          scratchCanvasRef.current = document.createElement('canvas');
+        }
+        drawDecodedFrameToCanvas(
+          canvasRef.current,
+          dicom,
+          decoded,
+          options,
+          mergedBlackoutRects,
+          locale,
+          scratchCanvasRef.current
+        );
+      })
+      .catch(() => {
+        // Keep previous rendered frame if an individual frame fails to decode
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [dicom, frameIndex, options, mergedBlackoutRects, locale]);
 
   const getNormalizedCoords = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -328,6 +358,15 @@ export const DicomViewport: React.FC<DicomViewportProps> = ({
               </span>
             </>
           )}
+          <span aria-hidden="true" className="hidden xl:inline">
+            ·
+          </span>
+          <span
+            className="hidden xl:inline font-mono whitespace-nowrap truncate"
+            title={dicom.metadata.transferSyntaxUid}
+          >
+            {dicom.metadata.transferSyntaxName}
+          </span>
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
