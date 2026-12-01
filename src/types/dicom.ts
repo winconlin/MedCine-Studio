@@ -59,6 +59,60 @@ export interface DicomTagEntry {
   isPhi: boolean;
 }
 
+export type DicomFileClassification = 'image' | 'video' | 'non_image_dicom' | 'invalid';
+
+export interface DicomHexRow {
+  offsetHex: string;
+  hexCells: string[];
+  asciiText: string;
+  hasMaskedPhi: boolean;
+}
+
+export interface DicomHexBlock {
+  labelDe: string;
+  labelEn: string;
+  startOffset: number;
+  byteCount: number;
+  rows: DicomHexRow[];
+  detectedSignature: string | null;
+}
+
+export interface DicomDiagnosticReport {
+  fileName: string;
+  fileSize: number;
+  classification: DicomFileClassification;
+  nonImageReasonDe?: string;
+  nonImageReasonEn?: string;
+  hasDicmPreamble: boolean;
+  transferSyntaxUid: string | null;
+  transferSyntaxName: string | null;
+  sopClassUid: string | null;
+  modality: string | null;
+  photometricInterpretation: string | null;
+  rows: number | null;
+  columns: number | null;
+  bitsAllocated: number | null;
+  samplesPerPixel: number | null;
+  numberOfFrames: number | null;
+  hasPixelData: boolean;
+  encapsulatedPixelData: boolean;
+  fragmentCount: number;
+  basicOffsetTableLength: number;
+  pixelDataOffset: number | null;
+  pixelDataLength: number | null;
+  errorDetail?: string;
+  headerHex: DicomHexBlock;
+  pixelHex: DicomHexBlock | null;
+}
+
+export interface RawVideoStream {
+  bytes: Uint8Array;
+  extension: 'mp4' | 'h264' | 'mpg';
+  mimeType: string;
+  codecLabel: string;
+  framesDecoded?: boolean;
+}
+
 export interface DicomMetadata {
   fileName: string;
   relativePath: string;
@@ -95,7 +149,7 @@ export interface DicomMetadata {
 export interface DecodedFrame {
   /** Grayscale or interleaved RGB samples when raw numeric */
   samples?: Uint8Array | Uint16Array | Int16Array;
-  /** Pre-converted RGBA pixels (e.g. from JPEG Baseline or YBR conversion) */
+  /** Pre-converted RGBA pixels (e.g. from JPEG Baseline, YBR, or VideoDecoder) */
   rgba?: Uint8ClampedArray;
   width: number;
   height: number;
@@ -117,6 +171,10 @@ export interface ParsedDicomFile {
   pixelMax: number;
   /** Optional raw binary for re-download of demo DICOMs */
   rawBytes?: Uint8Array;
+  /** Optional raw elementary/container stream for encapsulated H.264 / MPEG-2 DICOMs */
+  rawVideoStream?: RawVideoStream;
+  /** PHI-free technical structure & hex diagnostics */
+  diagnostic?: DicomDiagnosticReport;
 }
 
 export interface DicomDirSeries {
@@ -152,7 +210,7 @@ export interface ConversionOptions {
   blackoutRects: BlackoutRect[];
 }
 
-export type QueueStatus = 'queued' | 'processing' | 'done' | 'failed' | 'cancelled';
+export type QueueStatus = 'queued' | 'processing' | 'done' | 'failed' | 'cancelled' | 'skipped';
 
 export interface ConversionArtifact {
   fileName: string;
@@ -172,6 +230,7 @@ export interface QueueItem {
   errorMessage?: string;
   parsed?: ParsedDicomFile;
   sourceFile?: File;
+  diagnostic?: DicomDiagnosticReport;
   artifacts: ConversionArtifact[];
   /** Optional per-file blackout masks merged with global masks */
   blackoutRects: BlackoutRect[];

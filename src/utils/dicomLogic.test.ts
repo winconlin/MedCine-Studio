@@ -18,7 +18,9 @@ import {
   getPlaceholderName,
   getWindowPresetValues,
 } from './anonymizer';
-import {parseDicomBuffer} from './dicomParser';
+import {formatDiagnosticForClipboard} from './dicomDiagnostics';
+import {DicomParseError, parseDicomBuffer} from './dicomParser';
+import {demuxMpegTransportStream, parseH264Stream} from './dicomVideoCodecs';
 import {renderDecodedFrameToRgba, resolveFrameWindowParams} from './imageProcessing';
 import {
   buildConversionReport,
@@ -452,4 +454,244 @@ test('queue helpers reorder, prioritize, reload failed items, and build CSV/JSON
   assert.equal(report.summary.successful, 1);
   assert.equal(report.summary.failed, 1);
   assert.equal(report.summary.movingImages, 1);
+});
+
+test('unsupported transfer syntax (HEVC/H.265) reports PHI-free technical diagnostic report', async () => {
+  const fakeHevc = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01]);
+  const dcmBytes = buildEncapsulatedTestDicom({
+    transferSyntaxUid: '1.2.840.10008.1.2.4.107',
+    rows: 64,
+    cols: 64,
+    samplesPerPixel: 3,
+    photometric: 'YBR_PARTIAL_420',
+    fragments: [fakeHevc],
+    numberOfFrames: 30,
+  });
+
+  await assert.rejects(
+    async () => parseDicomBuffer(dcmBytes, 'LISO7EJ5'),
+    (err: unknown) => {
+      assert.ok(err instanceof DicomParseError, 'Expected DicomParseError');
+      assert.equal(err.isNonImage, false);
+      assert.equal(err.diagnostic.transferSyntaxUid, '1.2.840.10008.1.2.4.107');
+      assert.equal(err.diagnostic.columns, 64);
+      assert.equal(err.diagnostic.rows, 64);
+      const clipboard = formatDiagnosticForClipboard(err.diagnostic);
+      assert.ok(clipboard.includes('1.2.840.10008.1.2.4.107'));
+      assert.ok(clipboard.includes('HEVC / H.265'));
+      return true;
+    }
+  );
+});
+
+test('encapsulated multi-frame JPEG-LS Lossless (1.2.840.10008.1.2.4.80) decodes bit-exact via CharLS', async () => {
+  const charlsMod = await import('@cornerstonejs/codec-charls');
+  const factory = (charlsMod.default ?? charlsMod) as unknown as () => Promise<{
+    JpegLSEncoder: new () => {
+      getDecodedBuffer: (info: {
+        width: number;
+        height: number;
+        bitsPerSample: number;
+        componentCount: number;
+      }) => Uint8Array;
+      encode: () => void;
+      getEncodedBuffer: () => Uint8Array;
+      delete: () => void;
+    };
+  }>;
+  const charls = await factory();
+
+  const width = 16;
+  const height = 16;
+  const jlsFrames: Uint8Array[] = [];
+
+  for (let f = 0; f < 3; f++) {
+    const encoder = new charls.JpegLSEncoder();
+    const buf = encoder.getDecodedBuffer({
+      width,
+      height,
+      bitsPerSample: 8,
+      componentCount: 1,
+    });
+    for (let i = 0; i < width * height; i++) {
+      buf[i] = (i + f * 40) & 0xff;
+    }
+    encoder.encode();
+    jlsFrames.push(new Uint8Array(encoder.getEncodedBuffer()));
+    encoder.delete();
+  }
+
+  const dcmBytes = buildEncapsulatedTestDicom({
+    transferSyntaxUid: '1.2.840.10008.1.2.4.80',
+    rows: height,
+    cols: width,
+    samplesPerPixel: 1,
+    photometric: 'MONOCHROME2',
+    fragments: jlsFrames,
+    numberOfFrames: 3,
+  });
+
+  const parsed = await parseDicomBuffer(dcmBytes, 'JLS_CINE_TEST');
+  assert.equal(parsed.contentType, DicomContentType.MOVING_IMAGE);
+  assert.equal(parsed.metadata.numberOfFrames, 3);
+  assert.equal(parsed.metadata.transferSyntaxUid, '1.2.840.10008.1.2.4.80');
+  assert.equal(parsed.diagnostic?.pixelHex?.detectedSignature, 'JPEG-LS (SOI FF D8 + SOF55 FF F7)');
+
+  const f2 = await parsed.decodeFrame(2);
+  assert.ok(f2.samples);
+  assert.equal(f2.samples[0], 80);
+  assert.equal(f2.samples[5], 85);
+});
+
+test('encapsulated H.264 (1.2.840.10008.1.2.4.102) & MPEG-TS demuxing extract SPS codec and raw stream', async () => {
+  // Construct synthetic H.264 Annex B stream: SPS (High Profile 0x64, compat 0x00, level 0x28 = 4.0) + PPS + IDR + P-slice
+  const annexB = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, // SPS
+    0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x3c, 0x80, // PPS
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x11, // IDR keyframe
+    0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22, 0x33, // Delta frame
+  ]);
+
+  const h264Parsed = parseH264Stream(annexB);
+  assert.equal(h264Parsed.codecString, 'avc1.640028');
+  assert.equal(h264Parsed.accessUnits.length, 2);
+  assert.equal(h264Parsed.accessUnits[0].isKey, true);
+  assert.equal(h264Parsed.accessUnits[1].isKey, false);
+
+  // Wrap Annex B inside two 188-byte MPEG-TS packets with PES video header (00 00 01 E0)
+  const ts = new Uint8Array(188 * 2);
+  ts[0] = 0x47;
+  ts[1] = 0x41; // PUSI=1, PID=0x0100
+  ts[2] = 0x00;
+  ts[3] = 0x10; // Payload only
+  // PES header at offset 4: 00 00 01 E0 00 00 80 00 00 (9 bytes)
+  ts.set([0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x00, 0x00], 4);
+  ts.set(annexB, 13);
+  // Second TS packet (sync byte + null PID 0x1FFF)
+  ts[188] = 0x47;
+  ts[189] = 0x1f;
+  ts[190] = 0xff;
+  ts[191] = 0x10;
+
+  const demuxed = demuxMpegTransportStream(ts);
+  assert.ok(demuxed && demuxed.byteLength >= annexB.byteLength);
+  assert.equal(demuxed[0], 0x00);
+  assert.equal(demuxed[3], 0x01);
+  assert.equal(demuxed[4], 0x67);
+
+  const dcmBytes = buildEncapsulatedTestDicom({
+    transferSyntaxUid: '1.2.840.10008.1.2.4.102',
+    rows: 480,
+    cols: 640,
+    samplesPerPixel: 3,
+    photometric: 'YBR_PARTIAL_420',
+    fragments: [annexB],
+    numberOfFrames: 2,
+  });
+
+  const parsed = await parseDicomBuffer(dcmBytes, 'H264_CLIP');
+  assert.equal(parsed.contentType, DicomContentType.MOVING_IMAGE);
+  assert.ok(parsed.rawVideoStream);
+  assert.equal(parsed.rawVideoStream.extension, 'h264');
+  assert.ok(parsed.rawVideoStream.bytes.byteLength >= annexB.byteLength);
+});
+
+test('encapsulated MPEG-2 (1.2.840.10008.1.2.4.100) parses sequence header dimensions, fps, and raw .mpg stream', async () => {
+  // MPEG-2 Sequence Header (00 00 01 B3): 720x576, frame_rate_code=3 (25 fps) + 3 Picture Start Codes (00 00 01 00)
+  // width=720 (0x2D0), height=576 (0x240) -> b4=0x2D, b5=0x02, b6=0x40, b7=0x13 (aspect=1, fps=3)
+  const mpeg2 = new Uint8Array([
+    0x00, 0x00, 0x01, 0xb3, 0x2d, 0x02, 0x40, 0x13, 0xff, 0xff, 0xe0, 0x18,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x08,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x10,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x18,
+  ]);
+
+  const dcmBytes = buildEncapsulatedTestDicom({
+    transferSyntaxUid: '1.2.840.10008.1.2.4.100',
+    rows: 0,
+    cols: 0,
+    samplesPerPixel: 3,
+    photometric: 'YBR_PARTIAL_420',
+    fragments: [mpeg2],
+    numberOfFrames: 1,
+  });
+
+  const parsed = await parseDicomBuffer(dcmBytes, 'MPEG2_CLIP');
+  assert.equal(parsed.contentType, DicomContentType.MOVING_IMAGE);
+  assert.equal(parsed.metadata.columns, 720);
+  assert.equal(parsed.metadata.rows, 576);
+  assert.equal(parsed.metadata.cineRate, 25);
+  assert.equal(parsed.metadata.numberOfFrames, 3);
+  assert.ok(parsed.rawVideoStream);
+  assert.equal(parsed.rawVideoStream.extension, 'mpg');
+});
+
+test('non-image DICOM Structured Report (SR) is classified as skipped non-image instead of fatal error', async () => {
+  const enc = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const u16 = (v: number) => {
+    const b = new Uint8Array(2);
+    new DataView(b.buffer).setUint16(0, v, true);
+    return b;
+  };
+  const u32 = (v: number) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, v, true);
+    return b;
+  };
+  const writeTag = (g: number, e: number, vr: string, val: string) => {
+    let raw = enc.encode(val);
+    if (raw.length % 2 !== 0) {
+      const p = new Uint8Array(raw.length + 1);
+      p.set(raw);
+      p[raw.length] = vr === 'UI' ? 0x00 : 0x20;
+      raw = p;
+    }
+    chunks.push(u16(g), u16(e), enc.encode(vr), u16(raw.length), raw);
+  };
+
+  chunks.push(new Uint8Array(128), enc.encode('DICM'));
+  const tsVal = '1.2.840.10008.1.2.1\0';
+  const metaLen = 8 + tsVal.length;
+  chunks.push(u16(0x0002), u16(0x0000), enc.encode('UL'), u16(4), u32(metaLen));
+  chunks.push(u16(0x0002), u16(0x0010), enc.encode('UI'), u16(tsVal.length), enc.encode(tsVal));
+  writeTag(0x0008, 0x0016, 'UI', '1.2.840.10008.5.1.4.1.1.88.11'); // Basic Text SR
+  writeTag(0x0008, 0x0060, 'CS', 'SR');
+
+  const total = chunks.reduce((s, c) => s + c.length, 0);
+  const bytes = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    bytes.set(c, pos);
+    pos += c.length;
+  }
+
+  await assert.rejects(
+    async () => parseDicomBuffer(bytes, 'REPORT_SR'),
+    (err: unknown) => {
+      assert.ok(err instanceof DicomParseError);
+      assert.equal(err.isNonImage, true);
+      assert.equal(err.diagnostic.classification, 'non_image_dicom');
+      assert.equal(err.diagnostic.modality, 'SR');
+      return true;
+    }
+  );
+});
+
+test('diagnostic report masks patient PHI bytes in hex preview and clipboard output', async () => {
+  const bytes = generateSyntheticEchoDicom();
+  const parsed = await parseDicomBuffer(bytes, 'ECHO_PHI_CHECK.dcm');
+  assert.ok(parsed.diagnostic);
+
+  const anyMaskedRow = parsed.diagnostic.headerHex.rows.some(
+    (row) => row.hasMaskedPhi && row.hexCells.includes('••')
+  );
+  assert.equal(anyMaskedRow, true, 'Expected at least one PHI-masked hex row in headerHex');
+
+  const combinedAscii = parsed.diagnostic.headerHex.rows.map((r) => r.asciiText).join('');
+  assert.equal(combinedAscii.includes('WEBER'), false, 'Patient name must not appear in headerHex ASCII');
+  assert.equal(combinedAscii.includes('STEFAN'), false, 'Patient name must not appear in headerHex ASCII');
+
+  const clipboardText = formatDiagnosticForClipboard(parsed.diagnostic);
+  assert.equal(clipboardText.includes('WEBER'), false, 'Patient name must not leak to clipboard');
 });

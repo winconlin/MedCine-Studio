@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpToLine,
+  FileCode2,
   FolderOpen,
   RefreshCw,
   Shield,
@@ -11,6 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {DicomContentType, Locale, QueueItem} from '../types/dicom';
+import {extractFilesFromDataTransfer} from '../utils/folderDrop';
 import {formatFileSize} from '../utils/queueHelpers';
 import {PWAInstallButton} from './PWAInstallButton';
 
@@ -28,6 +30,7 @@ interface QueueSidebarProps {
   onRemoveItem: (id: string) => void;
   onReloadFailed: () => void;
   onClearQueue: () => void;
+  onOpenInspector: (id: string) => void;
 }
 
 const STATUS_LABELS: Record<QueueItem['status'], {de: string; en: string; cls: string}> = {
@@ -36,6 +39,7 @@ const STATUS_LABELS: Record<QueueItem['status'], {de: string; en: string; cls: s
   done: {de: 'Exportiert', en: 'Exported', cls: 'text-emerald-600 dark:text-emerald-400'},
   failed: {de: 'Fehler', en: 'Failed', cls: 'text-rose-600 dark:text-rose-400'},
   cancelled: {de: 'Abgebrochen', en: 'Cancelled', cls: 'text-amber-600 dark:text-amber-400'},
+  skipped: {de: 'Übersprungen', en: 'Skipped', cls: 'text-amber-600 dark:text-amber-400'},
 };
 
 export const QueueSidebar: React.FC<QueueSidebarProps> = ({
@@ -52,16 +56,18 @@ export const QueueSidebar: React.FC<QueueSidebarProps> = ({
   onRemoveItem,
   onReloadFailed,
   onClearQueue,
+  onOpenInspector,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
 
   const failedCount = items.filter((i) => i.status === 'failed' || i.status === 'cancelled').length;
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      onImportFiles(e.dataTransfer.files);
+    const dropped = await extractFilesFromDataTransfer(e.dataTransfer);
+    if (dropped.length > 0) {
+      onImportFiles(dropped);
     }
   };
 
@@ -188,8 +194,19 @@ export const QueueSidebar: React.FC<QueueSidebarProps> = ({
                     </p>
                   </button>
 
-                  {/* Queue Order & Remove Controls */}
+                  {/* Queue Order, Inspector & Remove Controls */}
                   <div className="flex items-center gap-0.5 shrink-0">
+                    {(item.diagnostic || item.parsed?.diagnostic) && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenInspector(item.id)}
+                        aria-label={`Inspect ${item.fileName}`}
+                        title={locale === 'de' ? 'Header- & Codec-Inspektor öffnen' : 'Open Header & Codec Inspector'}
+                        className="p-1 rounded text-slate-400 hover:text-cyan-500 cursor-pointer"
+                      >
+                        <FileCode2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={idx === 0}
@@ -232,7 +249,13 @@ export const QueueSidebar: React.FC<QueueSidebarProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => onSelect(item.id)}
+                  onClick={() => {
+                    if (!item.parsed && item.diagnostic) {
+                      onOpenInspector(item.id);
+                    } else {
+                      onSelect(item.id);
+                    }
+                  }}
                   className="w-full text-left cursor-pointer mt-0.5"
                 >
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
@@ -247,7 +270,15 @@ export const QueueSidebar: React.FC<QueueSidebarProps> = ({
                     · <span className={statusInfo.cls}>{statusInfo[locale]}</span>
                   </p>
                   {item.errorMessage && (
-                    <p className="text-[11px] text-rose-500 mt-1 line-clamp-2">{item.errorMessage}</p>
+                    <p
+                      className={`text-[11px] mt-1 line-clamp-2 ${
+                        item.status === 'skipped'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-rose-500'
+                      }`}
+                    >
+                      {item.errorMessage}
+                    </p>
                   )}
                 </button>
 

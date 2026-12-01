@@ -1,12 +1,14 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {BatchQueueView} from './components/BatchQueueView';
 import {DicomDirModal} from './components/DicomDirModal';
+import {DicomInspectorModal} from './components/DicomInspectorModal';
 import {DicomTagsView} from './components/DicomTagsView';
 import {DicomViewport} from './components/DicomViewport';
 import {InspectorPanel} from './components/InspectorPanel';
 import {OfflineIndicator} from './components/PWAInstallButton';
 import {PlatformPwaView} from './components/PlatformPwaView';
 import {QueueSidebar} from './components/QueueSidebar';
+import {usePWAUpdate} from './hooks/usePWAUpdate';
 import {usePersistedSettings} from './hooks/usePersistedSettings';
 import {
   BlackoutRect,
@@ -21,7 +23,12 @@ import {
   WindowPreset,
 } from './types/dicom';
 import {applyExportProfile} from './utils/anonymizer';
-import {isDicomDirBuffer, parseDicomBuffer, parseDicomDirBuffer} from './utils/dicomParser';
+import {
+  DicomParseError,
+  isDicomDirBuffer,
+  parseDicomBuffer,
+  parseDicomDirBuffer,
+} from './utils/dicomParser';
 import {exportSingleDicom, packageBatchZip, triggerBlobDownload} from './utils/exporter';
 import {
   buildConversionReport,
@@ -42,10 +49,12 @@ interface PendingDicomDirImport {
 export default function App() {
   const {options, locale, theme, setOptions, setLocale, setTheme, resetAllSettings} =
     usePersistedSettings();
+  const {updateAvailable, applyUpdate, dismissUpdate} = usePWAUpdate();
 
   const [activeSection, setActiveSection] = useState<ActiveSection>('workspace');
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [inspectedItemId, setInspectedItemId] = useState<string | null>(null);
   const [blackoutDrawMode, setBlackoutDrawMode] = useState(false);
 
   // Export & Batch Runner State
@@ -91,6 +100,7 @@ export default function App() {
           status: 'queued',
           progress: 0,
           parsed,
+          diagnostic: parsed.diagnostic,
           artifacts: [],
           blackoutRects: [],
         });
@@ -99,9 +109,10 @@ export default function App() {
           id,
           fileName: demo.fileName,
           fileSize: demo.bytes.byteLength,
-          status: 'failed',
+          status: err instanceof DicomParseError && err.isNonImage ? 'skipped' : 'failed',
           progress: 0,
           errorMessage: err instanceof Error ? err.message : String(err),
+          diagnostic: err instanceof DicomParseError ? err.diagnostic : undefined,
           artifacts: [],
           blackoutRects: [],
         });
@@ -150,6 +161,8 @@ export default function App() {
 
       const newItems: QueueItem[] = [];
       let loadedCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
 
       let processedIdx = 0;
       for (const file of files) {
@@ -167,17 +180,24 @@ export default function App() {
             status: 'queued',
             progress: 0,
             parsed,
+            sourceFile: file,
+            diagnostic: parsed.diagnostic,
             artifacts: [],
             blackoutRects: [],
           });
           loadedCount++;
         } catch (err) {
+          const isNonImage = err instanceof DicomParseError && err.isNonImage;
+          if (isNonImage) skippedCount++;
+          else failedCount++;
           newItems.push({
             id,
             fileName: file.name,
             fileSize: file.size,
-            status: 'failed',
+            status: isNonImage ? 'skipped' : 'failed',
             progress: 0,
+            sourceFile: file,
+            diagnostic: err instanceof DicomParseError ? err.diagnostic : undefined,
             errorMessage: err instanceof Error ? err.message : String(err),
             artifacts: [],
             blackoutRects: [],
@@ -193,11 +213,23 @@ export default function App() {
         setQueue((prev) => [...prev, ...newItems]);
         const firstValid = newItems.find((i) => i.parsed) ?? newItems[0];
         if (firstValid) setSelectedId(firstValid.id);
+        const detailDe = [
+          skippedCount > 0 ? `${skippedCount} übersprungen` : '',
+          failedCount > 0 ? `${failedCount} fehlerhaft` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
+        const detailEn = [
+          skippedCount > 0 ? `${skippedCount} skipped` : '',
+          failedCount > 0 ? `${failedCount} failed` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
         showNotice(
           locale === 'de'
-            ? `${loadedCount} DICOM-Datei(en) importiert (${newItems.length - loadedCount} fehlerhaft).`
-            : `Imported ${loadedCount} DICOM file(s) (${newItems.length - loadedCount} failed).`,
-          loadedCount > 0 ? 'success' : 'error'
+            ? `${loadedCount} DICOM-Datei(en) importiert${detailDe ? ` (${detailDe})` : ''}.`
+            : `Imported ${loadedCount} DICOM file(s)${detailEn ? ` (${detailEn})` : ''}.`,
+          loadedCount > 0 ? 'success' : failedCount > 0 ? 'error' : 'info'
         );
       }
     },
@@ -430,6 +462,11 @@ export default function App() {
         continue;
       }
 
+      if (item.status === 'skipped') {
+        setOverallProgress(Math.round(((i + 1) / snapshot.length) * 100));
+        continue;
+      }
+
       if (!item.parsed) {
         const msg = item.errorMessage || 'Datei konnte nicht als DICOM gelesen werden.';
         failures.push({sourceFile: item.fileName, message: msg});
@@ -523,6 +560,49 @@ export default function App() {
     pausedRef.current = false;
     setIsBatchPaused(false);
   };
+
+  const handleReloadFailed = useCallback(async () => {
+    const current = [...queue];
+    const updated: QueueItem[] = [];
+    for (const item of current) {
+      if (item.status !== 'failed' && item.status !== 'cancelled') {
+        updated.push(item);
+        continue;
+      }
+      if (!item.parsed && item.sourceFile) {
+        try {
+          const bytes = new Uint8Array(await item.sourceFile.arrayBuffer());
+          const relPath =
+            (item.sourceFile as File & {webkitRelativePath?: string}).webkitRelativePath ||
+            item.fileName;
+          const parsed = await parseDicomBuffer(bytes, item.fileName, relPath, item.id);
+          updated.push({
+            ...item,
+            status: 'queued',
+            progress: 0,
+            parsed,
+            diagnostic: parsed.diagnostic,
+            errorMessage: undefined,
+          });
+        } catch (err) {
+          const isNonImage = err instanceof DicomParseError && err.isNonImage;
+          updated.push({
+            ...item,
+            status: isNonImage ? 'skipped' : 'failed',
+            progress: 0,
+            diagnostic: err instanceof DicomParseError ? err.diagnostic : item.diagnostic,
+            errorMessage: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } else {
+        updated.push(...resetFailedQueueItems([item]));
+      }
+    }
+    setQueue(updated);
+  }, [queue]);
+
+  const inspectedItem = inspectedItemId ? queue.find((i) => i.id === inspectedItemId) ?? null : null;
+  const inspectedReport = inspectedItem?.diagnostic ?? inspectedItem?.parsed?.diagnostic ?? null;
 
   const navItems: Array<{id: ActiveSection; de: string; en: string}> = [
     {id: 'workspace', de: 'Arbeitsbereich', en: 'Workspace'},
@@ -627,6 +707,36 @@ export default function App() {
         })}
       </nav>
 
+      {/* PWA Update Available Banner */}
+      {updateAvailable && (
+        <div
+          role="status"
+          className="shrink-0 px-4 py-2 text-xs font-medium border-b bg-cyan-500/10 border-cyan-500/30 text-cyan-800 dark:text-cyan-200 flex items-center justify-between gap-4"
+        >
+          <span>
+            {locale === 'de'
+              ? 'Eine neue Version von MedCine Studio ist verfügbar.'
+              : 'A new version of MedCine Studio is available.'}
+          </span>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={applyUpdate}
+              className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer"
+            >
+              {locale === 'de' ? 'Jetzt aktualisieren' : 'Update now'}
+            </button>
+            <button
+              type="button"
+              onClick={dismissUpdate}
+              className="text-xs underline opacity-80 hover:opacity-100 cursor-pointer"
+            >
+              {locale === 'de' ? 'Später' : 'Later'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Transient Feedback Banner */}
       {notice && (
         <div
@@ -671,11 +781,12 @@ export default function App() {
                 return next;
               });
             }}
-            onReloadFailed={() => setQueue((prev) => resetFailedQueueItems(prev))}
+            onReloadFailed={() => void handleReloadFailed()}
             onClearQueue={() => {
               setQueue([]);
               setSelectedId(null);
             }}
+            onOpenInspector={(id) => setInspectedItemId(id)}
           />
 
           <DicomViewport
@@ -724,7 +835,7 @@ export default function App() {
           onStartBatch={() => void handleStartBatch()}
           onTogglePause={handleTogglePause}
           onCancelBatch={handleCancelBatch}
-          onReloadFailed={() => setQueue((prev) => resetFailedQueueItems(prev))}
+          onReloadFailed={() => void handleReloadFailed()}
           onMoveItem={(id, dir) => setQueue((prev) => moveQueueItem(prev, id, dir))}
           onPrioritizeItem={(id) => setQueue((prev) => prioritizeQueueItem(prev, id))}
           onRemoveItem={(id) => {
@@ -734,6 +845,7 @@ export default function App() {
             setSelectedId(id);
             setActiveSection('workspace');
           }}
+          onOpenInspector={(id) => setInspectedItemId(id)}
         />
       )}
 
@@ -769,6 +881,14 @@ export default function App() {
           locale={locale}
           onConfirm={(ids) => void handleConfirmDicomDirSeries(ids)}
           onClose={() => setPendingDicomDir(null)}
+        />
+      )}
+
+      {inspectedReport && (
+        <DicomInspectorModal
+          report={inspectedReport}
+          locale={locale}
+          onClose={() => setInspectedItemId(null)}
         />
       )}
 

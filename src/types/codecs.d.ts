@@ -47,3 +47,40 @@ declare module 'jpeg-js' {
   const mod: {decode: typeof decode; encode: typeof encode};
   export default mod;
 }
+
+declare module '@cornerstonejs/codec-charls/decode' {
+  export interface CharLSFrameInfo {
+    width: number;
+    height: number;
+    bitsPerSample: number;
+    componentCount: number;
+  }
+  export class JpegLSDecoder {
+    getEncodedBuffer(size: number): Uint8Array;
+    decode(): void;
+    getFrameInfo(): CharLSFrameInfo;
+    getInterleaveMode(): number;
+    getNearLossless(): number;
+    getDecodedBuffer(): Uint8Array;
+    delete(): void;
+  }
+  export interface CharLSDecodeModule {
+    JpegLSDecoder: typeof JpegLSDecoder;
+  }
+  export default function initCharLSDecode(): Promise<CharLSDecodeModule>;
+}
+
+declare module '@cornerstonejs/codec-charls' {
+  import type {CharLSFrameInfo, JpegLSDecoder} from '@cornerstonejs/codec-charls/decode';
+  export class JpegLSEncoder {
+    getDecodedBuffer(frameInfo: CharLSFrameInfo): Uint8Array;
+    encode(): void;
+    getEncodedBuffer(): Uint8Array;
+    delete(): void;
+  }
+  export interface CharLSFullModule {
+    JpegLSDecoder: typeof JpegLSDecoder;
+    JpegLSEncoder: typeof JpegLSEncoder;
+  }
+  export default function initCharLSFull(): Promise<CharLSFullModule>;
+}

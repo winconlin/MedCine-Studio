@@ -320,6 +320,14 @@ export async function exportSingleDicom(
       }
       onProgress?.(Math.round(((idx + 1) / (formats.length + 1)) * 90));
     }
+  } else if (dicom.rawVideoStream && !dicom.rawVideoStream.framesDecoded) {
+    // Encapsulated MPEG-2 or H.264 stream where browser couldn't frame-decode: export lossless raw stream directly
+    const rawCopy = new Uint8Array(dicom.rawVideoStream.bytes);
+    const streamBlob = new Blob([rawCopy], {type: dicom.rawVideoStream.mimeType});
+    artifacts.push(
+      createArtifact(`${baseName}.${dicom.rawVideoStream.extension}`, streamBlob, 'video')
+    );
+    onProgress?.(85);
   } else {
     const formats = options.videoFormats.length > 0 ? options.videoFormats : ['mp4'];
     for (let idx = 0; idx < formats.length; idx++) {

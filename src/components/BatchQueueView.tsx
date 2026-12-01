@@ -1,10 +1,13 @@
-import React from 'react';
+import React, {useState} from 'react';
 import {
   Archive,
   ArrowDown,
   ArrowUp,
   ArrowUpToLine,
+  Check,
+  Copy,
   Download,
+  FileCode2,
   FileJson,
   Pause,
   Play,
@@ -13,6 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {ConversionReport, DicomContentType, Locale, QueueItem} from '../types/dicom';
+import {formatDiagnosticForClipboard} from '../utils/dicomDiagnostics';
 import {triggerBlobDownload} from '../utils/exporter';
 import {formatFileSize} from '../utils/queueHelpers';
 
@@ -33,6 +37,7 @@ interface BatchQueueViewProps {
   onPrioritizeItem: (id: string) => void;
   onRemoveItem: (id: string) => void;
   onInspectItem: (id: string) => void;
+  onOpenInspector: (id: string) => void;
 }
 
 export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
@@ -52,15 +57,34 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
   onPrioritizeItem,
   onRemoveItem,
   onInspectItem,
+  onOpenInspector,
 }) => {
+  const [copiedDiag, setCopiedDiag] = useState(false);
   const doneCount = items.filter((i) => i.status === 'done').length;
-  const failedCount = items.filter((i) => i.status === 'failed' || i.status === 'cancelled').length;
+  const failedItems = items.filter((i) => i.status === 'failed' || i.status === 'cancelled');
+  const failedCount = failedItems.length;
   const movingCount = items.filter(
     (i) => i.parsed?.contentType === DicomContentType.MOVING_IMAGE
   ).length;
   const stillCount = items.filter(
     (i) => i.parsed?.contentType === DicomContentType.SINGLE_IMAGE
   ).length;
+
+  const handleCopyDiagnostics = async () => {
+    const blocks = failedItems.slice(0, 10).map((item) => {
+      const report = item.diagnostic ?? item.parsed?.diagnostic;
+      if (report) return formatDiagnosticForClipboard(report);
+      return `${item.fileName} (${formatFileSize(item.fileSize)}): ${item.errorMessage || 'Unbekannter Fehler'}`;
+    });
+    const text = `MedCine Studio — PHI-freie Diagnose (${failedCount} fehlerhafte Datei(en)):\n\n${blocks.join('\n\n---\n\n')}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedDiag(true);
+      setTimeout(() => setCopiedDiag(false), 2500);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
 
   const handleDownloadReport = () => {
     if (!lastReport) return;
@@ -87,8 +111,8 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
               {locale === 'de'
-                ? 'Automatische Einzelbild-/Bewegtbild-Erkennung, Priorisierung, Pause/Fortsetzen, Sidecars (.json/.csv) und ZIP-Paket.'
-                : 'Automatic still/cine detection, prioritization, pause/resume, metadata sidecars (.json/.csv), and ZIP packaging.'}
+                ? 'Unkomprimiert, JPEG, JPEG-LS, JPEG-Lossless, J2K, RLE, H.264 & MPEG-2 · Einzel-/Bewegtbild-Erkennung, Sidecars (.json/.csv) & ZIP.'
+                : 'Uncompressed, JPEG, JPEG-LS, JPEG-Lossless, J2K, RLE, H.264 & MPEG-2 · Still/cine detection, sidecars (.json/.csv) & ZIP.'}
             </p>
           </div>
 
@@ -133,14 +157,32 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
             )}
 
             {failedCount > 0 && !isRunning && (
-              <button
-                type="button"
-                onClick={onReloadFailed}
-                className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-amber-500/60 whitespace-nowrap cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>{locale === 'de' ? 'Fehlgeschlagene neu laden' : 'Load Failed'}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={onReloadFailed}
+                  className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-amber-500/60 whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{locale === 'de' ? 'Fehlgeschlagene neu laden' : 'Load Failed'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDiagnostics()}
+                  className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 whitespace-nowrap cursor-pointer"
+                >
+                  {copiedDiag ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>
+                    {copiedDiag
+                      ? locale === 'de'
+                        ? 'Diagnose kopiert'
+                        : 'Diagnostics copied'
+                      : locale === 'de'
+                        ? 'Diagnose kopieren'
+                        : 'Copy Diagnostics'}
+                  </span>
+                </button>
+              </>
             )}
 
             {batchZipBlob && (
@@ -252,7 +294,13 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
                       <td className="py-3 px-4">
                         <button
                           type="button"
-                          onClick={() => onInspectItem(item.id)}
+                          onClick={() => {
+                            if (!item.parsed && item.diagnostic) {
+                              onOpenInspector(item.id);
+                            } else {
+                              onInspectItem(item.id);
+                            }
+                          }}
                           className="font-medium text-slate-900 dark:text-slate-100 hover:text-cyan-600 dark:hover:text-cyan-400 text-left cursor-pointer"
                         >
                           {item.fileName}
@@ -262,17 +310,27 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
                         </div>
                       </td>
                       <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                        {item.parsed
-                          ? `${item.parsed.metadata.modality} · ${
-                              isMoving
+                        {item.parsed ? (
+                          <div>
+                            <div>
+                              {item.parsed.metadata.modality} ·{' '}
+                              {isMoving
                                 ? `${item.parsed.metadata.numberOfFrames}F ${
                                     locale === 'de' ? 'Bewegtbild' : 'Cine'
                                   }`
                                 : locale === 'de'
                                   ? 'Einzelbild'
-                                  : 'Still'
-                            }`
-                          : '—'}
+                                  : 'Still'}
+                            </div>
+                            <div className="text-[11px] text-slate-400 font-sans">
+                              {item.parsed.metadata.transferSyntaxName}
+                            </div>
+                          </div>
+                        ) : item.diagnostic?.modality ? (
+                          <span className="text-slate-500">{item.diagnostic.modality}</span>
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         <span
@@ -281,9 +339,11 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
                               ? 'text-emerald-600 dark:text-emerald-400'
                               : item.status === 'failed'
                                 ? 'text-rose-600 dark:text-rose-400'
-                                : item.status === 'processing'
-                                  ? 'text-cyan-600 dark:text-cyan-400'
-                                  : 'text-slate-500 dark:text-slate-400'
+                                : item.status === 'skipped'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : item.status === 'processing'
+                                    ? 'text-cyan-600 dark:text-cyan-400'
+                                    : 'text-slate-500 dark:text-slate-400'
                           }`}
                         >
                           {item.status === 'processing'
@@ -296,16 +356,26 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
                                 ? locale === 'de'
                                   ? 'Fehlgeschlagen'
                                   : 'Failed'
-                                : item.status === 'cancelled'
+                                : item.status === 'skipped'
                                   ? locale === 'de'
-                                    ? 'Abgebrochen'
-                                    : 'Cancelled'
-                                  : locale === 'de'
-                                    ? 'Wartend'
-                                    : 'Queued'}
+                                    ? 'Übersprungen'
+                                    : 'Skipped'
+                                  : item.status === 'cancelled'
+                                    ? locale === 'de'
+                                      ? 'Abgebrochen'
+                                      : 'Cancelled'
+                                    : locale === 'de'
+                                      ? 'Wartend'
+                                      : 'Queued'}
                         </span>
                         {item.errorMessage && (
-                          <div className="text-[11px] text-rose-500 mt-0.5 max-w-[200px] truncate">
+                          <div
+                            className={`text-[11px] mt-1 max-w-[360px] whitespace-normal break-words leading-snug select-text ${
+                              item.status === 'skipped'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-rose-500'
+                            }`}
+                          >
                             {item.errorMessage}
                           </div>
                         )}
@@ -331,6 +401,18 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
+                          {(item.diagnostic || item.parsed?.diagnostic) && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenInspector(item.id)}
+                              aria-label={`Inspect header of ${item.fileName}`}
+                              title={locale === 'de' ? 'Header- & Codec-Inspektor' : 'Header & Codec Inspector'}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/10 cursor-pointer"
+                            >
+                              <FileCode2 className="w-3.5 h-3.5" />
+                              <span>{locale === 'de' ? 'Inspektor' : 'Inspect'}</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={idx === 0 || isRunning}

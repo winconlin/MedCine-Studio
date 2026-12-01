@@ -1,3 +1,4 @@
+import type {CharLSDecodeModule} from '@cornerstonejs/codec-charls/decode';
 import dicomParser from 'dicom-parser';
 import jpegJs from 'jpeg-js';
 import {Decoder as JpegLosslessDecoder} from 'jpeg-lossless-decoder-js';
@@ -136,6 +137,40 @@ export function decodeUncompressedColorToRgba(
   return rgba;
 }
 
+export function isCompressedTransferSyntax(uid: string): boolean {
+  return (
+    uid.startsWith('1.2.840.10008.1.2.4.') ||
+    uid === '1.2.840.10008.1.2.5'
+  );
+}
+
+/**
+ * Decodes PALETTE COLOR (0028,0004) indexed pixels into RGBA using DICOM Red/Green/Blue LUTs.
+ */
+export function decodePaletteColorToRgba(
+  indices: Uint8Array | Uint16Array,
+  redLut: Uint8Array,
+  greenLut: Uint8Array,
+  blueLut: Uint8Array,
+  firstMapped: number
+): Uint8ClampedArray {
+  const totalPixels = indices.length;
+  const rgba = new Uint8ClampedArray(totalPixels * 4);
+  const maxR = Math.max(0, redLut.length - 1);
+  const maxG = Math.max(0, greenLut.length - 1);
+  const maxB = Math.max(0, blueLut.length - 1);
+
+  for (let i = 0; i < totalPixels; i++) {
+    const idx = Math.max(0, indices[i] - firstMapped);
+    const dst = i * 4;
+    rgba[dst] = redLut[idx <= maxR ? idx : maxR] ?? 0;
+    rgba[dst + 1] = greenLut[idx <= maxG ? idx : maxG] ?? 0;
+    rgba[dst + 2] = blueLut[idx <= maxB ? idx : maxB] ?? 0;
+    rgba[dst + 3] = 255;
+  }
+  return rgba;
+}
+
 /**
  * Pure TypeScript DICOM RLE Lossless (1.2.840.10008.1.2.5) decoder (DICOM PS3.5 Annex G).
  */
@@ -270,7 +305,7 @@ function startsWithMarker(bytes: Uint8Array, pos: number, marker: number[]): boo
 /**
  * Splits concatenated JPEG frames stored inside a single encapsulated fragment (rare vendor quirk).
  */
-function findEmbeddedJpegRanges(bytes: Uint8Array): Array<{start: number; end: number}> {
+export function findEmbeddedJpegRanges(bytes: Uint8Array): Array<{start: number; end: number}> {
   const ranges: Array<{start: number; end: number}> = [];
   let i = 0;
   while (i + 3 < bytes.length) {
@@ -671,6 +706,109 @@ function decodeJpeg2000(frameBytes: Uint8Array, metadata: DicomMetadata): Decode
   return {samples, width, height, samplesPerPixel: 1};
 }
 
+let charLsModulePromise: Promise<CharLSDecodeModule> | null = null;
+
+async function getCharLsModule(): Promise<CharLSDecodeModule> {
+  if (!charLsModulePromise) {
+    charLsModulePromise = import('@cornerstonejs/codec-charls/decode').then(async (mod) => {
+      const factory = (mod.default ?? mod) as unknown as () => Promise<CharLSDecodeModule>;
+      return factory();
+    });
+  }
+  return charLsModulePromise;
+}
+
+function hasJpegLsSof55Marker(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return false;
+  const limit = Math.min(bytes.byteLength - 1, 128);
+  for (let i = 2; i < limit; i++) {
+    if (bytes[i] === 0xff && bytes[i + 1] === 0xf7) return true;
+  }
+  return false;
+}
+
+/**
+ * Decodes JPEG-LS Lossless (1.2.840.10008.1.2.4.80) and Near-Lossless (.81) frames
+ * via lazy-loaded CharLS WebAssembly codec.
+ */
+export async function decodeJpegLs(
+  rawFrameBytes: Uint8Array,
+  metadata: DicomMetadata
+): Promise<DecodedFrame> {
+  const frameBytes = trimJpegPadding(rawFrameBytes);
+  const charls = await getCharLsModule();
+  const decoder = new charls.JpegLSDecoder();
+
+  try {
+    const encodedBuffer = decoder.getEncodedBuffer(frameBytes.byteLength);
+    encodedBuffer.set(frameBytes);
+    decoder.decode();
+
+    const frameInfo = decoder.getFrameInfo();
+    const interleaveMode = decoder.getInterleaveMode();
+    // Copy immediately out of WASM linear memory before freeing the decoder
+    const decodedCopy = new Uint8Array(decoder.getDecodedBuffer());
+
+    const width = frameInfo.width || metadata.columns;
+    const height = frameInfo.height || metadata.rows;
+    const components = frameInfo.componentCount || metadata.samplesPerPixel || 1;
+    const bitsPerSample = frameInfo.bitsPerSample || metadata.bitsAllocated || 8;
+    const totalPixels = width * height;
+
+    if (components >= 3) {
+      let colorRaw = decodedCopy;
+      let planarConfig = interleaveMode === 0 ? 1 : 0;
+
+      // InterleaveMode 1 = line-interleaved (row R, row G, row B) -> convert to pixel-interleaved
+      if (interleaveMode === 1 && decodedCopy.byteLength >= width * height * 3) {
+        const interleaved = new Uint8Array(width * height * 3);
+        for (let y = 0; y < height; y++) {
+          const rowBase = y * width * 3;
+          for (let x = 0; x < width; x++) {
+            const dst = (y * width + x) * 3;
+            interleaved[dst] = decodedCopy[rowBase + x];
+            interleaved[dst + 1] = decodedCopy[rowBase + width + x];
+            interleaved[dst + 2] = decodedCopy[rowBase + width * 2 + x];
+          }
+        }
+        colorRaw = interleaved;
+        planarConfig = 0;
+      }
+
+      return {
+        rgba: decodeUncompressedColorToRgba(
+          colorRaw,
+          height,
+          width,
+          metadata.photometricInterpretation,
+          planarConfig
+        ),
+        width,
+        height,
+        samplesPerPixel: 3,
+      };
+    }
+
+    if (bitsPerSample > 8 && decodedCopy.byteLength >= totalPixels * 2) {
+      const sampleCount = Math.floor(decodedCopy.byteLength / 2);
+      const samples =
+        metadata.pixelRepresentation === 1
+          ? new Int16Array(decodedCopy.buffer, decodedCopy.byteOffset, sampleCount)
+          : new Uint16Array(decodedCopy.buffer, decodedCopy.byteOffset, sampleCount);
+      return {samples, width, height, samplesPerPixel: 1};
+    }
+
+    return {
+      samples: decodedCopy,
+      width,
+      height,
+      samplesPerPixel: 1,
+    };
+  } finally {
+    decoder.delete();
+  }
+}
+
 /**
  * Decodes a single encapsulated DICOM frame according to Transfer Syntax UID,
  * with smart fallback detection by bitstream magic bytes if the header UID is misleading.
@@ -685,6 +823,10 @@ export async function decodeEncapsulatedFrame(
     return decodeRleFrame(frameBytes, metadata);
   }
 
+  if (uid === '1.2.840.10008.1.2.4.80' || uid === '1.2.840.10008.1.2.4.81') {
+    return decodeJpegLs(frameBytes, metadata);
+  }
+
   if (uid === '1.2.840.10008.1.2.4.57' || uid === '1.2.840.10008.1.2.4.70') {
     return decodeJpegLossless(frameBytes, metadata);
   }
@@ -697,12 +839,19 @@ export async function decodeEncapsulatedFrame(
     try {
       return await decodeJpegBaseline(frameBytes, metadata);
     } catch {
-      // Some vendors label JPEG Lossless frames under .50/.51; try Lossless as fallback
+      // Some vendors label JPEG-LS or JPEG Lossless frames under .50/.51
+      if (hasJpegLsSof55Marker(frameBytes)) {
+        return decodeJpegLs(frameBytes, metadata);
+      }
       return decodeJpegLossless(frameBytes, metadata);
     }
   }
 
   // Magic-byte sniffing fallback for non-standard or missing Transfer Syntax UIDs
+  if (hasJpegLsSof55Marker(frameBytes)) {
+    return decodeJpegLs(frameBytes, metadata);
+  }
+
   if (startsWithMarker(frameBytes, 0, [0xff, 0xd8])) {
     try {
       return await decodeJpegBaseline(frameBytes, metadata);
