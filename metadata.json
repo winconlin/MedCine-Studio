@@ -1,0 +1,6 @@
+{
+  "name": "MedCine Studio",
+  "description": "Plattformübergreifender DICOM-Konverter, Viewer und Batch-Prozessor mit Anonymisierung, Pixel-Schwärzung und lokalem Export für Web, macOS, Windows, Linux, iOS und Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
